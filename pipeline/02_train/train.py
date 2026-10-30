@@ -64,9 +64,10 @@ model.use_release()
 model.config["train"]["csv_file"] = annotations_file
 model.config["train"]["root_dir"] = crop_dir
 model.config["train"]["fast_dev_run"] = args.fast_dev_run
+model.config["workers"] = 0
 
 logger = CSVLogger(save_dir=cs.repo_path(cfg, "logs_dir"), name=f"train_{args.product}")
-model.create_trainer(max_epochs=epochs, logger=logger)
+model.create_trainer(max_epochs=epochs, logger=logger, accelerator="gpu", devices=1)
 model.trainer.fit(model)
 
 # ---- Checkpoint round-trip check ------------------------------------------
