@@ -20,6 +20,7 @@
 #     vs the reference, so the deficit (missed trees) is resolved by class;
 #     plus paired per-tile mean crown size, height, and DBH
 #
+<<<<<<< HEAD
 # Usage:  Rscript pipeline/05_crown_metrics/summarize_crowns.R --site HARV
 #         [--reference NEON10] [--sample 200000]
 #         [--paired-tiles 30|all] [--tiles 725000_4705000,726000_4705000]
@@ -29,52 +30,166 @@
 # most --paired-max-na % crowns lacking height in any set (proxy for edge or
 # no-LiDAR tiles), and at least --paired-min-ref reference crowns (drops
 # mostly non-forest tiles). --tiles overrides the draw with an explicit list.
+=======
+# Two ways to run it:
+#
+#   Batch (Slurm, unchanged):
+#     Rscript pipeline/05_crown_metrics/summarize_crowns.R --site HARV
+#             [--reference NEON10] [--sample 200000]
+#     Always writes tables, figures, and the markdown report.
+#
+#   Interactive (RStudio):
+#     Open this file, edit the SETTINGS block below, and run section by
+#     section (Ctrl/Cmd+Enter, or Ctrl/Cmd+Alt+T for the current section; the
+#     "# ---- name ----" headers show in the document outline). Nothing is
+#     written to reports/ unless save_outputs = TRUE. Plots are kept in the
+#     `figs` list; print one with figs$dbh_density. The EXPLORE section at the
+#     bottom has helpers for poking at single tiles, cells, and variables.
+#
+>>>>>>> ec585e4 (fix)
 # Output: reports/tables/crowns_{site}_*.csv, reports/crowns_{site}_report.md,
 #         reports/figures/crowns_{site}/*.png
 # =============================================================================
+# dyn.load("/apps/spack/0.21/pitzer/linux-rhel9-skylake/proj/gcc/12.3.0/9.2.1-buhooyr/lib64/libproj.so", local = FALSE)
+# dyn.load("/apps/spack/0.21/pitzer/linux-rhel9-skylake/gdal/gcc/12.3.0/3.7.3-wmnbnyd/lib64/libgdal.so", local = FALSE)
+# library(sf)
+# ---- Setup ----
+# Repo root: from Rscript's --file, else the open RStudio document, else the
+# working directory, walking up until config/products.yaml is found.
 cs_repo_root <- function() {
+  is_root <- function(d) file.exists(file.path(d, "config", "products.yaml"))
   f <- sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE))
-  if (length(f)) normalizePath(file.path(dirname(f), "..", "..")) else getwd()
+  if (length(f)) {
+    d <- normalizePath(file.path(dirname(f), "..", ".."), mustWork = FALSE)
+    if (is_root(d)) return(d)
+  }
+  start <- getwd()
+  if (requireNamespace("rstudioapi", quietly = TRUE) && rstudioapi::isAvailable()) {
+    p <- tryCatch(rstudioapi::getSourceEditorContext()$path, error = function(e) "")
+    if (nzchar(p)) start <- dirname(p)
+  }
+  d <- normalizePath(start)
+  repeat {
+    if (is_root(d)) return(d)
+    parent <- dirname(d)
+    if (parent == d) stop("Can't find the repo root from ", start,
+                          ". Open this file from the repo, or setwd() into the repo.")
+    d <- parent
+  }
 }
 source(file.path(cs_repo_root(), "src", "R", "utils.R"))
 cs_osc_env()
 suppressPackageStartupMessages({ library(data.table); library(ggplot2) })
+cfg <- cs_config(cs_repo_root())
 
+<<<<<<< HEAD
 args <- cs_args(list(site = "REQUIRED", reference = "NEON10", sample = "200000",
                      paired_tiles = "30", tiles = NA, paired_min_ref = "1000",
                      paired_max_na = "5", paired_boot = "2000"))
 cfg  <- cs_config(cs_repo_root())
 site <- args$site
 n_sample  <- as.integer(args$sample)
+=======
+# ---- SETTINGS (edit here when running interactively) ----
+if (interactive()) {
+  opts <- list(
+    site         = "HARV",
+    reference    = "NEON10",
+    sample       = 200000,   # crowns per set used for density plots
+    products     = NULL,     # e.g. c("NEON10", "NAIP30"); NULL = every product in products.yaml
+    max_tiles    = 20,     # e.g. 20 for a quick look; same tiles used for every set so comparisons stay paired
+    use_cache    = TRUE,     # reuse the combined crown table between sessions (rebuilt if any CSV is newer)
+    save_outputs = FALSE     # TRUE writes tables, figures, and the report to reports/
+  )
+} else {
+  a <- cs_args(list(site = "REQUIRED", reference = "NEON10", sample = "200000"))
+  opts <- list(site = a$site, reference = a$reference, sample = as.integer(a$sample),
+               products = NULL, max_tiles = NULL, use_cache = FALSE, save_outputs = TRUE)
+}
+
+site      <- opts$site
+ref       <- opts$reference
+n_sample  <- as.integer(opts$sample)
+>>>>>>> ec585e4 (fix)
 min_cells <- cfg$size_abundance$min_crowns_per_cell
 chunk     <- cfg$size_abundance$chunk_size
-fig_dir   <- dirname(cs_rpath(cfg, "figures", paste0("crowns_", site), "x"))
-dir.create(fig_dir, showWarnings = FALSE, recursive = TRUE)
-tab <- function(name) cs_rpath(cfg, "tables", paste0("crowns_", site, "_", name, ".csv"))
+is_subset <- !is.null(opts$max_tiles) || !is.null(opts$products)
+if (opts$save_outputs && is_subset) {
+  message("save_outputs ignored: products/max_tiles subset is set, and a partial report would overwrite the full one.")
+  opts$save_outputs <- FALSE
+}
+fig_dir <- file.path(cfg$repo_root, cfg$reports_dir, "figures", paste0("crowns_", site))
+tab     <- function(name) cs_rpath(cfg, "tables", paste0("crowns_", site, "_", name, ".csv"))
+save_tab <- function(x, name) if (opts$save_outputs && !is.null(x)) fwrite(x, tab(name))
 set.seed(1)
 
-# ---- Load every available product x height dataset -------------------------
-cols <- c("crown_id", "grid_id", "Area", "Diameter", "Max_Height", "DBH", "tile")
-data_dir <- cs_spath(cfg, "crown_datasets_dir")
-sets <- list()
-for (product in names(cfg$products)) for (h in names(cfg$height_sources)) {
+# ---- Load crowns ----
+# Every available product x height dataset, one row per crown.
+cols      <- c("crown_id", "grid_id", "Area", "Diameter", "Max_Height", "DBH", "tile")
+data_dir  <- cs_spath(cfg, "crown_datasets_dir")
+products  <- if (is.null(opts$products)) names(cfg$products) else opts$products
+cache_rds <- file.path(data_dir, "cache", paste0(site, "_crowns.rds"))
+
+# Files per set label, e.g. NAIP30 (NEON CHM heights) or NAIP30_morford
+crown_files <- list()
+for (product in products) for (h in names(cfg$height_sources)) {
   label <- if (h == "neon_chm") product else paste0(product, "_", h)
-  files <- list.files(data_dir, pattern = paste0("^", site, "_", label, "_trees_.*\\.csv$"), full.names = TRUE)
-  if (!length(files)) next
-  d <- rbindlist(lapply(files, fread, select = cols), fill = TRUE)
-  d[, `:=`(product = product, height_source = h)]
-  sets[[label]] <- d
-  cat(sprintf("%-16s %4d tiles  %9d crowns\n", label, length(files), nrow(d)))
+  f <- list.files(data_dir, pattern = paste0("^", site, "_", label, "_trees_.*\\.csv$"), full.names = TRUE)
+  if (length(f)) crown_files[[label]] <- list(product = product, height_source = h, files = f)
 }
-if (!length(sets)) stop("No crown datasets for ", site, " in ", data_dir)
-dt <- rbindlist(sets, use.names = TRUE)
+if (!length(crown_files)) stop("No crown datasets for ", site, " in ", data_dir)
+
+# Tile subset: drawn from tiles every set has, so per-tile comparisons stay paired
+keep_tiles <- NULL
+if (!is.null(opts$max_tiles)) {
+  shared <- Reduce(intersect, lapply(crown_files, function(x) cs_tile_id(x$files)))
+  keep_tiles <- sort(sample(shared, min(length(shared), opts$max_tiles)))
+  cat("Tile subset:", length(keep_tiles), "of", length(shared), "shared tiles\n")
+}
+
+read_sets <- function() {
+  sets <- list()
+  for (label in names(crown_files)) {
+    x <- crown_files[[label]]
+    f <- if (is.null(keep_tiles)) x$files else x$files[cs_tile_id(x$files) %in% keep_tiles]
+    d <- rbindlist(lapply(f, fread, select = cols), fill = TRUE)
+    d[, `:=`(product = x$product, height_source = x$height_source)]
+    sets[[label]] <- d
+  }
+  rbindlist(sets, use.names = TRUE)
+}
+
+newest_csv <- max(file.mtime(unlist(lapply(crown_files, `[[`, "files"))))
+cache_ok   <- opts$use_cache && file.exists(cache_rds) && file.mtime(cache_rds) > newest_csv
+if (cache_ok) {
+  cat("Reading cached crown table:", cache_rds, "\n")
+  dt <- readRDS(cache_rds)
+  if (!is.null(opts$products)) dt <- dt[product %in% opts$products]
+  if (!is.null(keep_tiles))    dt <- dt[tile %in% keep_tiles]
+} else {
+  dt <- read_sets()
+  # Only cache the full table, so a subset never stands in for it later
+  if (opts$use_cache && !is_subset) {
+    dir.create(dirname(cache_rds), showWarnings = FALSE, recursive = TRUE)
+    saveRDS(dt, cache_rds, compress = FALSE)
+    cat("Cached crown table:", cache_rds, "\n")
+  }
+}
 dt[, set := factor(ifelse(height_source == "neon_chm", product, paste0(product, " (", height_source, ")")))]
-rm(sets); invisible(gc())
+print(dt[, .(tiles = uniqueN(tile), crowns = .N), by = set])
+invisible(gc())
 
 lai_file <- file.path(cs_spath(cfg, "lai_dir"), paste0(site, "_gridLAI.csv"))
 lai <- if (file.exists(lai_file)) fread(lai_file)[is.finite(lai_val), unique(grid_id)] else NULL
 
-# ---- 1. Summary per product x height ---------------------------------------
+grid_file <- cs_dpath(cfg, "site_grid_file", site = site)
+grid      <- if (file.exists(grid_file)) cs_read_grid(cfg, site) else NULL
+area_ha   <- if (!is.null(grid)) sum(as.numeric(st_area(grid))) / 1e4 else NA_real_
+# With a tile subset, per-hectare values use the area of the cells actually covered
+if (!is.null(grid) && !is.null(keep_tiles))
+  area_ha <- sum(as.numeric(st_area(grid[grid$grid_id %in% dt$grid_id, ]))) / 1e4
+
+# ---- 1. Summary per product x height ----
 q <- function(x, p) as.numeric(quantile(x, p, na.rm = TRUE))
 cells <- dt[!is.na(grid_id), .N, by = .(set, product, height_source, grid_id)]
 summary_tab <- dt[, .(
@@ -98,18 +213,15 @@ cell_tab <- cells[, .(
 ), by = .(set, product, height_source)]
 summary_tab <- merge(summary_tab, cell_tab, by = c("set", "product", "height_source"))
 summary_tab[, pct_cells_eligible := round(100 * n_cells_eligible / n_cells, 1)]
-fwrite(summary_tab, tab("summary"))
+save_tab(summary_tab, "summary")
 
-# ---- 2. Counts relative to the reference product ---------------------------
-ref <- args$reference
-counts_neon <- dt[height_source == "neon_chm"]
-tile_counts <- counts_neon[, .N, by = .(product, tile)]
+# ---- 2. Counts relative to the reference product ----
+tile_counts <- dt[height_source == "neon_chm", .N, by = .(product, tile)]
 cell_counts <- cells[height_source == "neon_chm", .(product, grid_id, N)]
-vs_ref_tile <- vs_ref_cell <- NULL
+vs_ref_tile <- vs_ref_cell <- ref_stats <- NULL
 if (ref %in% tile_counts$product) {
   vs_ref_tile <- merge(tile_counts[product != ref], tile_counts[product == ref, .(tile, N_ref = N)], by = "tile")
   vs_ref_tile[, pct_diff := 100 * (N - N_ref) / N_ref]
-  fwrite(vs_ref_tile, tab("tiles_vs_reference"))
   vs_ref_cell <- merge(cell_counts[product != ref], cell_counts[product == ref, .(grid_id, N_ref = N)],
                        by = "grid_id")
   fit_stats <- function(x, y) list(n = length(x), r2 = cor(x, y)^2, rmse = sqrt(mean((x - y)^2)),
@@ -119,11 +231,15 @@ if (ref %in% tile_counts$product) {
                     wilcoxon_p = if (.N > 1) suppressWarnings(wilcox.test(N, N_ref, paired = TRUE)$p.value)
                                  else NA_real_), by = product],
     vs_ref_cell[, fit_stats(N, N_ref), by = product], by = "product")
-  fwrite(ref_stats, tab("counts_vs_reference"))
-}
+  save_tab(vs_ref_tile, "tiles_vs_reference")
+  save_tab(ref_stats, "counts_vs_reference")
+} else message("Reference '", ref, "' not loaded; skipping count comparisons.")
 
-# ---- 3. NEON CHM vs Morford heights on identical crowns --------------------
-hc <- NULL
+# Wide per-cell counts, one column per product (handy for exploring)
+cell_wide <- dcast(cell_counts, grid_id ~ product, value.var = "N", fill = 0L)
+
+# ---- 3. NEON CHM vs Morford heights on identical crowns ----
+hp <- hc <- NULL
 if (all(c("neon_chm", "morford") %in% dt$height_source)) {
   hp <- merge(dt[height_source == "neon_chm", .(product, tile, crown_id, h_neon = Max_Height, dbh_neon = DBH)],
               dt[height_source == "morford",  .(product, tile, crown_id, h_mor = Max_Height, dbh_mor = DBH)],
@@ -132,20 +248,20 @@ if (all(c("neon_chm", "morford") %in% dt$height_source)) {
   hc <- hp[, .(n_pairs = .N, r2 = cor(h_mor, h_neon)^2, bias_m = mean(h_mor - h_neon),
                rmse_m = sqrt(mean((h_mor - h_neon)^2)), mae_m = mean(abs(h_mor - h_neon)),
                dbh_bias_cm = mean(dbh_mor - dbh_neon, na.rm = TRUE)), by = product]
-  fwrite(hc, tab("height_comparison"))
+  save_tab(hc, "height_comparison")
 }
 
-# ---- 3b. Distribution differences vs the reference -------------------------
+# ---- 3b. Distribution differences vs the reference ----
 # With millions of crowns every p-value is ~0; KS D, Wasserstein-1, and the
 # median ratio are the effect sizes to report. Each set is compared with the
 # reference measured with NEON CHM heights.
+w1 <- function(x, y) { p <- seq(0.0005, 0.9995, length.out = 2000)
+                       mean(abs(quantile(x, p, names = FALSE) - quantile(y, p, names = FALSE))) }
 dist_tab <- NULL
 ref_set <- dt[product == ref & height_source == "neon_chm"]
 if (nrow(ref_set)) {
-  w1 <- function(x, y) { p <- seq(0.0005, 0.9995, length.out = 2000)
-                         mean(abs(quantile(x, p, names = FALSE) - quantile(y, p, names = FALSE))) }
   rows <- list()
-  for (lv in setdiff(levels(dt$set), unique(ref_set$set))) {
+  for (lv in setdiff(levels(dt$set), unique(as.character(ref_set$set)))) {
     d <- dt[set == lv]
     for (v in c("Area", "Diameter", "Max_Height", "DBH")) {
       x <- d[[v]][is.finite(d[[v]])]; y <- ref_set[[v]][is.finite(ref_set[[v]])]
@@ -157,19 +273,18 @@ if (nrow(ref_set)) {
     }
   }
   dist_tab <- rbindlist(rows)
-  fwrite(dist_tab, tab("distributions_vs_reference"))
+  save_tab(dist_tab, "distributions_vs_reference")
 }
 
-# ---- 3c. Crowns per hectare by DBH size class -------------------------------
-grid_file <- cs_dpath(cfg, "site_grid_file", site = site)
-area_ha <- if (file.exists(grid_file)) sum(as.numeric(st_area(cs_read_grid(cfg, site)))) / 1e4 else NA_real_
+# ---- 3c. Crowns per hectare by DBH size class ----
 breaks <- c(seq(0, 80, by = 10), Inf)
 size_tab <- dt[is.finite(DBH), .N, by = .(set, size_class = cut(DBH, breaks, right = FALSE,
              labels = c(paste0(head(breaks, -2), "-", breaks[-c(1, length(breaks))]), "80+")))]
 size_tab[, `:=`(prop = N / sum(N), per_ha = N / area_ha), by = set]
 setorder(size_tab, set, size_class)
-fwrite(size_tab, tab("size_classes"))
+save_tab(size_tab, "size_classes")
 
+<<<<<<< HEAD
 # ---- 3d. Paired crown counts per 1 km tile, by size class -------------------
 # Real counts on a subset of tiles (no subsampling of crowns). For each set vs
 # the reference: crowns per tile in each DBH, height, and crown diameter class,
@@ -277,62 +392,65 @@ if (length(paired_tiles) >= 2) {
 
 # ---- 4. Figures (distributions from a seeded sample per set) ---------------
 set.seed(1)   # keep figure samples independent of the paired-tile draw
+=======
+# ---- 4. Figures ----
+# Built into `figs`; print any one with figs$<name>. Distributions use a
+# seeded sample of up to n_sample crowns per set.
+>>>>>>> ec585e4 (fix)
 smp <- dt[, .SD[sample(.N, min(.N, n_sample))], by = set]
-save_fig <- function(p, name, w = 8, h = 5) ggsave(file.path(fig_dir, name), p, width = w, height = h, dpi = 200)
-th <- theme_bw(base_size = 11)
+th  <- theme_bw(base_size = 11)
+figs <- list()
+fig_size <- list()   # width, height in inches for saving
 
-save_fig(ggplot(smp[is.finite(DBH) & DBH > 0], aes(DBH, colour = set)) + geom_density() +
-           scale_x_log10() + labs(x = "DBH (cm, log scale)", y = "Density", colour = NULL,
-           title = paste(site, "DBH distribution"), caption = paste("Up to", n_sample, "crowns per set")) + th,
-         "dbh_density.png")
-save_fig(ggplot(size_tab, aes(size_class, if (is.na(area_ha)) N else per_ha, fill = set)) +
-           geom_col(position = position_dodge(preserve = "single")) + scale_y_log10() +
-           labs(x = "DBH size class (cm)", y = if (is.na(area_ha)) "Crowns (log scale)" else "Crowns per ha (log scale)",
-                fill = NULL, title = paste(site, "crowns by DBH size class")) + th,
-         "size_class_distribution.png", 9, 5)
-save_fig(ggplot(smp[Area > 0], aes(Area, colour = set)) + geom_density() + scale_x_log10() +
-           labs(x = "Crown area (m², log scale)", y = "Density", colour = NULL,
-                title = paste(site, "crown area distribution")) + th, "crown_area_density.png")
-save_fig(ggplot(smp[is.finite(Max_Height)], aes(Max_Height)) + geom_histogram(binwidth = 1) +
-           facet_wrap(~set, scales = "free_y") +
-           labs(x = "Max crown height (m)", y = "Crowns", title = paste(site, "crown heights")) + th,
-         "height_hist.png", 10, 6)
-save_fig(ggplot(cells, aes(N)) + geom_histogram(bins = 60) +
-           geom_vline(xintercept = min_cells, linetype = 2, colour = "firebrick") +
-           facet_wrap(~set, scales = "free_y") +
-           labs(x = "Crowns per 1 ha cell", y = "Cells",
-                title = paste(site, "crowns per cell"), subtitle = paste("Dashed line: alpha minimum of", min_cells)) + th,
-         "crowns_per_cell_hist.png", 10, 6)
+figs$dbh_density <- ggplot(smp[is.finite(DBH) & DBH > 0], aes(DBH, colour = set)) + geom_density() +
+  scale_x_log10() + labs(x = "DBH (cm, log scale)", y = "Density", colour = NULL,
+  title = paste(site, "DBH distribution"), caption = paste("Up to", n_sample, "crowns per set")) + th
+figs$size_class_distribution <- ggplot(size_tab, aes(size_class, if (is.na(area_ha)) N else per_ha, fill = set)) +
+  geom_col(position = position_dodge(preserve = "single")) + scale_y_log10() +
+  labs(x = "DBH size class (cm)", y = if (is.na(area_ha)) "Crowns (log scale)" else "Crowns per ha (log scale)",
+       fill = NULL, title = paste(site, "crowns by DBH size class")) + th
+fig_size$size_class_distribution <- c(9, 5)
+figs$crown_area_density <- ggplot(smp[Area > 0], aes(Area, colour = set)) + geom_density() + scale_x_log10() +
+  labs(x = "Crown area (m², log scale)", y = "Density", colour = NULL,
+       title = paste(site, "crown area distribution")) + th
+figs$height_hist <- ggplot(smp[is.finite(Max_Height)], aes(Max_Height)) + geom_histogram(binwidth = 1) +
+  facet_wrap(~set, scales = "free_y") +
+  labs(x = "Max crown height (m)", y = "Crowns", title = paste(site, "crown heights")) + th
+fig_size$height_hist <- c(10, 6)
+figs$crowns_per_cell_hist <- ggplot(cells, aes(N)) + geom_histogram(bins = 60) +
+  geom_vline(xintercept = min_cells, linetype = 2, colour = "firebrick") +
+  facet_wrap(~set, scales = "free_y") +
+  labs(x = "Crowns per 1 ha cell", y = "Cells",
+       title = paste(site, "crowns per cell"), subtitle = paste("Dashed line: alpha minimum of", min_cells)) + th
+fig_size$crowns_per_cell_hist <- c(10, 6)
 
 if (!is.null(vs_ref_cell)) {
-  save_fig(ggplot(vs_ref_cell, aes(N_ref, N)) + geom_bin2d(bins = 60) +
-             geom_abline(linetype = 2) + facet_wrap(~product) + coord_equal() +
-             labs(x = paste("Crowns per cell,", ref), y = "Crowns per cell", fill = "Cells",
-                  title = paste(site, "crowns per cell vs", ref)) + th,
-           "crowns_per_cell_vs_reference.png", 9, 5)
+  figs$crowns_per_cell_vs_reference <- ggplot(vs_ref_cell, aes(N_ref, N)) + geom_bin2d(bins = 60) +
+    geom_abline(linetype = 2) + facet_wrap(~product) + coord_equal() +
+    labs(x = paste("Crowns per cell,", ref), y = "Crowns per cell", fill = "Cells",
+         title = paste(site, "crowns per cell vs", ref)) + th
+  fig_size$crowns_per_cell_vs_reference <- c(9, 5)
 }
 if (!is.null(hc)) {
   hs <- hp[, .SD[sample(.N, min(.N, n_sample))], by = product]
-  save_fig(ggplot(hs, aes(h_neon, h_mor)) + geom_bin2d(bins = 80) + geom_abline(linetype = 2) +
-             facet_wrap(~product) + coord_equal() +
-             labs(x = "NEON LiDAR CHM height (m)", y = "Morford et al. height (m)", fill = "Crowns",
-                  title = paste(site, "crown height: NEON CHM vs Morford")) + th,
-           "height_neon_vs_morford.png", 9, 5)
+  figs$height_neon_vs_morford <- ggplot(hs, aes(h_neon, h_mor)) + geom_bin2d(bins = 80) + geom_abline(linetype = 2) +
+    facet_wrap(~product) + coord_equal() +
+    labs(x = "NEON LiDAR CHM height (m)", y = "Morford et al. height (m)", fill = "Crowns",
+         title = paste(site, "crown height: NEON CHM vs Morford")) + th
+  fig_size$height_neon_vs_morford <- c(9, 5)
 }
-
-grid_file <- cs_dpath(cfg, "site_grid_file", site = site)
-if (file.exists(grid_file)) {
-  grid <- cs_read_grid(cfg, site)
+if (!is.null(grid)) {
   mp <- merge(grid, cells[height_source == "neon_chm", .(grid_id, product, N)], by = "grid_id")
   mp$N_plot <- ifelse(mp$N >= min_cells, mp$N, NA)
-  save_fig(ggplot(mp) + geom_sf(aes(fill = N_plot), colour = NA) + facet_wrap(~product) +
-             scale_fill_viridis_c(na.value = "grey80") +
-             labs(fill = "Crowns", title = paste(site, "crowns per 1 ha cell"),
-                  subtitle = paste("Grey: below alpha minimum of", min_cells)) +
-             theme_void(base_size = 11) + theme(plot.background = element_rect(fill = "white", colour = NA)),
-           "crowns_per_cell_map.png", 10, 6)
+  figs$crowns_per_cell_map <- ggplot(mp) + geom_sf(aes(fill = N_plot), colour = NA) + facet_wrap(~product) +
+    scale_fill_viridis_c(na.value = "grey80") +
+    labs(fill = "Crowns", title = paste(site, "crowns per 1 ha cell"),
+         subtitle = paste("Grey: below alpha minimum of", min_cells)) +
+    theme_void(base_size = 11) + theme(plot.background = element_rect(fill = "white", colour = NA))
+  fig_size$crowns_per_cell_map <- c(10, 6)
 }
 
+<<<<<<< HEAD
 if (!is.null(paired_tab)) {
   pt <- paired_tab[variable != "All" & size_class != "no value"]
   pt[, variable := factor(variable, levels = names(class_defs),
@@ -398,6 +516,23 @@ if (!is.null(paired_tab)) {
 }
 
 # ---- 5. Readiness report ----------------------------------------------------
+=======
+#figs$dbh_hist <- 
+ggplot(smp[is.finite(DBH) & DBH > 0], aes(DBH, fill = set)) + geom_histogram(alpha=0.7, position = "identity") +
+  scale_x_log10() + labs(x = "DBH (cm, log scale)", y = "Density", colour = NULL,
+                         title = paste(site, "DBH distribution"), caption = paste("Up to", n_sample, "crowns per set")) + th
+
+if (opts$save_outputs) {
+  dir.create(fig_dir, showWarnings = FALSE, recursive = TRUE)
+  for (nm in names(figs)) {
+    wh <- if (is.null(fig_size[[nm]])) c(8, 5) else fig_size[[nm]]
+    ggsave(file.path(fig_dir, paste0(nm, ".png")), figs[[nm]], width = wh[1], height = wh[2], dpi = 200)
+  }
+}
+cat("Figures available:", paste0("figs$", names(figs), collapse = ", "), "\n")
+
+# ---- 5. Readiness report ----
+>>>>>>> ec585e4 (fix)
 flag <- function(s) {
   f <- character()
   if (s$pct_height_na > 5)   f <- c(f, sprintf("%.1f%% crowns without height", s$pct_height_na))
@@ -418,7 +553,7 @@ for (i in seq_len(nrow(summary_tab))) {
                       s$pct_cells_eligible, ifelse(is.na(s$n_cells_eligible_with_lai), "LAI not extracted",
                       s$n_cells_eligible_with_lai), s$alpha_array_tasks, s$pct_height_na, flag(s)))
 }
-if (exists("ref_stats")) {
+if (!is.null(ref_stats)) {
   md <- c(md, "", paste0("## Crown counts vs ", ref, " (NEON CHM heights)"), "",
           "| Product | Median % difference per tile | Paired Wilcoxon p | Cell R² | Cell RMSE | Cell bias |",
           "|---|---|---|---|---|---|",
@@ -457,6 +592,65 @@ if (!is.null(paired_tab)) {
                     paired_means$mean_paired_diff, paired_means$wilcoxon_p))
 }
 md <- c(md, "", paste0("Figures: `reports/figures/crowns_", site, "/`. Tables: `reports/tables/crowns_", site, "_*.csv`."))
-md_file <- file.path(cfg$repo_root, cfg$reports_dir, paste0("crowns_", site, "_report.md"))
-writeLines(md, md_file)
-cat(paste(md, collapse = "\n"), "\n")
+if (opts$save_outputs) {
+  writeLines(md, file.path(cfg$repo_root, cfg$reports_dir, paste0("crowns_", site, "_report.md")))
+}
+if (interactive()) print(summary_tab[, .(set, n_crowns, n_tiles, n_cells, n_cells_eligible, pct_cells_eligible,
+                                         alpha_array_tasks, pct_height_na, pct_height_zero)]) else
+  cat(paste(md, collapse = "\n"), "\n")
+
+# ---- EXPLORE (interactive only) ----
+# Helpers for looking at the data yourself. Nothing here runs in batch mode.
+# Objects worth knowing: dt (all crowns), cells (crowns per set x cell),
+# cell_wide (cell counts, one column per product), summary_tab, ref_stats,
+# dist_tab, size_tab, hp (paired NEON/Morford heights), figs.
+if (interactive()) {
+
+  # All crowns on one tile (optionally one or more sets), e.g. crowns_on("725000_4705000")
+  crowns_on <- function(tile_id, sets = NULL) {
+    x <- dt[tile == tile_id]
+    if (!is.null(sets)) x <- x[set %in% sets]
+    x
+  }
+
+  # Per-set summary for any subset of crowns, e.g. describe(dt[Max_Height > 20])
+  describe <- function(x, vars = c("Area", "Diameter", "Max_Height", "DBH")) {
+    melt(x, id.vars = "set", measure.vars = vars)[is.finite(value), .(
+      n = .N, p05 = q(value, .05), p25 = q(value, .25), median = median(value),
+      p75 = q(value, .75), p95 = q(value, .95)), by = .(set, variable)][order(variable, set)]
+  }
+
+  # Compare one variable across sets, on any subset of crowns,
+  # e.g. compare_var("Max_Height"), compare_var("DBH", dt[tile == "725000_4705000"])
+  compare_var <- function(v, x = smp, log_x = v %in% c("Area", "DBH")) {
+    p <- ggplot(x[is.finite(get(v)) & (!log_x | get(v) > 0)], aes(.data[[v]], colour = set)) +
+      geom_density() + labs(colour = NULL, title = paste(site, v)) + th
+    if (log_x) p <- p + scale_x_log10()
+    p
+  }
+
+  # DBH distribution of every set within one 1 ha cell, with the alpha minimum noted,
+  # e.g. cell_profile(cell_wide[order(-NAIP30)]$grid_id[1])
+  cell_profile <- function(id, binwidth = 2) {
+    x <- dt[grid_id == id & is.finite(DBH)]
+    ggplot(x, aes(DBH, fill = set)) + geom_histogram(binwidth = binwidth, position = "identity", alpha = 0.5) +
+      labs(fill = NULL, title = paste(site, "cell", id),
+           subtitle = paste(x[, .N, by = set][, paste0(set, ": ", N, collapse = ", ")],
+                            "| alpha minimum", min_cells)) + th
+  }
+
+  # Tiles where a product departs most from the reference, e.g. worst_tiles("NAIP30")
+  worst_tiles <- function(prod, n = 10) {
+    if (is.null(vs_ref_tile)) stop("Reference not loaded")
+    vs_ref_tile[product == prod][order(-abs(pct_diff))][seq_len(min(.N, n))]
+  }
+
+  # Examples:
+  # figs$dbh_density
+  # describe(dt)
+  # compare_var("Diameter")
+  # worst_tiles("NAIP60")
+  # crowns_on(worst_tiles("NAIP60")$tile[1])[, .N, by = set]
+  # cell_profile(cell_wide$grid_id[1])
+  # cell_wide[, .(n = .N, NAIP30_vs_ref = median(NAIP30 / pmax(NEON10, 1)))]
+}

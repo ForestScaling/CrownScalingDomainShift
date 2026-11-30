@@ -41,9 +41,9 @@ products:
     description: NAIP 30 cm (VT, NH, MA 2023)
     res_m: 0.3
     tile_glob: Imagery/NAIP/{site}/30cm/match_NEON/NAIP_30cm_{site}_*_{tile}.tif
-    predict: {patch_size: 200, patch_overlap: 0.25}   # 60 m focal view
+    predict: {patch_size: 380, patch_overlap: 0.25}   # = median short side of training crops (~114 m)
   NAIP60:
     description: NAIP 60 cm (ME, VT, NH, MA, NY 2021)
     res_m: 0.6
     tile_glob: Imagery/NAIP/{site}/60cm/match_NEON/NAIP_60cm_{site}_*_{tile}.tif
-    predict: {patch_size: 100, patch_overlap: 0.25}   # 60 m focal view, mirrors NAIP30 (CONFIRM)
+    predict: {patch_size: 190, patch_overlap: 0.25}   # = median short side of training crops (~114 m)
