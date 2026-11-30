@@ -15,9 +15,20 @@
 #   - distribution differences vs the reference (KS D, Wasserstein-1, median
 #     ratio) for area, diameter, height, DBH; paired Wilcoxon test on tile counts
 #   - crowns per hectare by DBH size class
+#   - paired crown counts on a subset of 1 km tiles: real (not subsampled)
+#     counts per tile by DBH, height, and crown diameter class for every set
+#     vs the reference, so the deficit (missed trees) is resolved by class;
+#     plus paired per-tile mean crown size, height, and DBH
 #
 # Usage:  Rscript pipeline/05_crown_metrics/summarize_crowns.R --site HARV
 #         [--reference NEON10] [--sample 200000]
+#         [--paired-tiles 30|all] [--tiles 725000_4705000,726000_4705000]
+#         [--paired-min-ref 1000] [--paired-max-na 5] [--paired-boot 2000]
+#
+# Paired tiles are drawn (seeded) from tiles present in every set, with at
+# most --paired-max-na % crowns lacking height in any set (proxy for edge or
+# no-LiDAR tiles), and at least --paired-min-ref reference crowns (drops
+# mostly non-forest tiles). --tiles overrides the draw with an explicit list.
 # Output: reports/tables/crowns_{site}_*.csv, reports/crowns_{site}_report.md,
 #         reports/figures/crowns_{site}/*.png
 # =============================================================================
@@ -29,7 +40,9 @@ source(file.path(cs_repo_root(), "src", "R", "utils.R"))
 cs_osc_env()
 suppressPackageStartupMessages({ library(data.table); library(ggplot2) })
 
-args <- cs_args(list(site = "REQUIRED", reference = "NEON10", sample = "200000"))
+args <- cs_args(list(site = "REQUIRED", reference = "NEON10", sample = "200000",
+                     paired_tiles = "30", tiles = NA, paired_min_ref = "1000",
+                     paired_max_na = "5", paired_boot = "2000"))
 cfg  <- cs_config(cs_repo_root())
 site <- args$site
 n_sample  <- as.integer(args$sample)
@@ -157,7 +170,113 @@ size_tab[, `:=`(prop = N / sum(N), per_ha = N / area_ha), by = set]
 setorder(size_tab, set, size_class)
 fwrite(size_tab, tab("size_classes"))
 
+# ---- 3d. Paired crown counts per 1 km tile, by size class -------------------
+# Real counts on a subset of tiles (no subsampling of crowns). For each set vs
+# the reference: crowns per tile in each DBH, height, and crown diameter class,
+# zero-filled so every tile x class pair is present. The deficit is net
+# (N_ref - N per tile and class), not crown-matched: a merged or enlarged crown
+# both removes trees from small classes and adds them to larger ones.
+lab_breaks <- function(b) c(paste0(head(b, -2), "-", b[-c(1, length(b))]), paste0(b[length(b) - 1], "+"))
+class_defs <- list(DBH        = list(col = "DBH",        breaks = c(seq(0, 80, by = 10), Inf)),
+                   Max_Height = list(col = "Max_Height", breaks = c(seq(0, 35, by = 5), Inf)),
+                   Diameter   = list(col = "Diameter",   breaks = c(0, 2, 4, 6, 8, 10, 15, Inf)))
+paired_tab <- paired_counts <- paired_means <- tile_elig <- NULL
+paired_tiles <- character()
+if (nrow(ref_set) && uniqueN(dt$set) > 1) {
+  ref_lv <- as.character(ref_set$set[1])
+  n_all  <- uniqueN(dt$set)
+  tile_elig <- dt[, .(n = .N, pct_height_na = 100 * mean(is.na(Max_Height))), by = .(set, tile)][, .(
+    n_sets = .N, n_ref = sum(n[set == ref_lv]), max_pct_height_na = round(max(pct_height_na), 2)), by = tile]
+  tile_elig[, eligible := n_sets == n_all & max_pct_height_na <= as.numeric(args$paired_max_na) &
+                          n_ref >= as.numeric(args$paired_min_ref)]
+  elig_tiles <- sort(tile_elig[eligible == TRUE, tile])
+  if (!is.na(args$tiles)) {
+    paired_tiles <- unique(strsplit(as.character(args$tiles), "[,; ]+")[[1]])
+    bad <- setdiff(paired_tiles, tile_elig[n_sets == n_all, tile])
+    if (length(bad)) stop("--tiles not present in every set: ", paste(bad, collapse = ", "))
+    if (length(setdiff(paired_tiles, elig_tiles)))
+      warning("Using --tiles that fail the eligibility filters: ",
+              paste(setdiff(paired_tiles, elig_tiles), collapse = ", "))
+  } else if (identical(args$paired_tiles, "all")) {
+    paired_tiles <- elig_tiles
+  } else {
+    k <- min(as.integer(args$paired_tiles), length(elig_tiles))
+    set.seed(1)
+    paired_tiles <- sort(elig_tiles[sample.int(length(elig_tiles), k)])
+  }
+  tile_elig[, paired := tile %in% paired_tiles]
+  fwrite(tile_elig[order(-paired, tile)], tab("paired_tiles"))
+  cat(sprintf("Paired tiles: %d of %d eligible (%d tiles in every set)\n",
+              length(paired_tiles), length(elig_tiles), tile_elig[n_sets == n_all, .N]))
+}
+if (length(paired_tiles) >= 2) {
+  pd <- dt[tile %in% paired_tiles]
+  sets_all <- levels(dt$set)
+  # Zero-filled counts per set x tile x class; "All" is the tile total
+  count_var <- function(v) {
+    b <- class_defs[[v]]$breaks; lv <- c(lab_breaks(b), "no value")
+    cnt <- pd[, .N, by = .(set = as.character(set), tile,
+                           size_class = cut(get(class_defs[[v]]$col), b, right = FALSE, labels = lab_breaks(b)))]
+    cnt[, size_class := as.character(size_class)][is.na(size_class), size_class := "no value"]
+    full <- CJ(set = sets_all, tile = paired_tiles, size_class = lv)
+    full <- merge(full, cnt[, .(N = sum(N)), by = .(set, tile, size_class)],
+                  by = c("set", "tile", "size_class"), all.x = TRUE)
+    full[is.na(N), N := 0L][, `:=`(variable = v, size_class = factor(size_class, levels = lv))]
+  }
+  tot <- merge(CJ(set = sets_all, tile = paired_tiles), pd[, .N, by = .(set = as.character(set), tile)],
+               by = c("set", "tile"), all.x = TRUE)[is.na(N), N := 0L][, `:=`(variable = "All", size_class = "all")]
+  paired_counts <- rbindlist(c(list(tot), lapply(names(class_defs), count_var)), use.names = TRUE)
+  paired_counts[, size_class := as.character(size_class)]
+  pc <- merge(paired_counts[set != ref_lv],
+              paired_counts[set == ref_lv, .(tile, variable, size_class, N_ref = N)],
+              by = c("tile", "variable", "size_class"))
+  pc[, diff := N - N_ref]
+  setorder(pc, set, variable, size_class, tile)
+  fwrite(pc[, .(set, variable, size_class, tile, N, N_ref, diff)], tab("paired_tile_counts"))
+
+  # Ratio of totals with a tile bootstrap (same resampled tiles for every class)
+  n_t <- length(paired_tiles); n_boot <- as.integer(args$paired_boot); ha <- n_t * 100   # 1 km tile = 100 ha
+  set.seed(1)
+  bidx <- matrix(sample.int(n_t, n_t * n_boot, replace = TRUE), nrow = n_t)
+  boot_ratio <- function(x, y) {
+    r <- colSums(matrix(x[bidx], nrow = n_t)) / colSums(matrix(y[bidx], nrow = n_t))
+    r <- r[is.finite(r)]
+    if (length(r)) as.numeric(quantile(r, c(.025, .975))) else c(NA_real_, NA_real_)
+  }
+  pwil <- function(x, y) if (any(x != y)) tryCatch(suppressWarnings(wilcox.test(x, y, paired = TRUE)$p.value),
+                                                   error = function(e) NA_real_) else NA_real_
+  paired_tab <- pc[, {
+    ci <- boot_ratio(N, N_ref); tr <- sum(N_ref); tn <- sum(N)
+    .(n_tiles = .N, ref_total = tr, total = tn,
+      ref_per_ha = tr / ha, per_ha = tn / ha,
+      mean_diff_per_tile = mean(diff), sd_diff_per_tile = sd(diff),
+      count_ratio = tn / tr, ratio_lo95 = ci[1], ratio_hi95 = ci[2],
+      pct_missed_net = 100 * (tr - tn) / tr, missed_per_ha_net = (tr - tn) / ha,
+      tiles_with_deficit = sum(N < N_ref), wilcoxon_p = pwil(N, N_ref))
+  }, by = .(set, variable, size_class)]
+  # Class labels repeat across variables (e.g. "10-15"), so order by rank within variable
+  class_rank <- function(v, cl) if (v == "All") rep(0L, length(cl)) else
+    match(cl, c(lab_breaks(class_defs[[v]]$breaks), "no value"))
+  paired_tab[, class_rank := class_rank(variable[1], size_class), by = variable]
+  setorder(paired_tab, set, variable, class_rank)
+  fwrite(paired_tab, tab("paired_counts_by_class"))
+
+  # Paired per-tile means of crown size, height, DBH
+  mvars <- c("Area", "Diameter", "Max_Height", "DBH")
+  tm <- pd[, lapply(.SD, function(x) mean(x[is.finite(x)])), by = .(set = as.character(set), tile), .SDcols = mvars]
+  tm <- melt(tm, id.vars = c("set", "tile"), variable.name = "variable", value.name = "mean")
+  tm <- merge(tm[set != ref_lv], tm[set == ref_lv, .(tile, variable, mean_ref = mean)], by = c("tile", "variable"))
+  tm <- tm[is.finite(mean) & is.finite(mean_ref)]
+  paired_means <- tm[, .(n_tiles = .N, mean_of_tile_means = mean(mean), mean_of_tile_means_ref = mean(mean_ref),
+                         mean_paired_diff = mean(mean - mean_ref), sd_paired_diff = sd(mean - mean_ref),
+                         wilcoxon_p = pwil(mean, mean_ref)), by = .(set, variable)]
+  fwrite(paired_means, tab("paired_tile_means"))
+} else if (!is.null(tile_elig)) {
+  cat("Fewer than 2 paired tiles; skipping paired counts. Relax --paired-min-ref / --paired-max-na or pass --tiles.\n")
+}
+
 # ---- 4. Figures (distributions from a seeded sample per set) ---------------
+set.seed(1)   # keep figure samples independent of the paired-tile draw
 smp <- dt[, .SD[sample(.N, min(.N, n_sample))], by = set]
 save_fig <- function(p, name, w = 8, h = 5) ggsave(file.path(fig_dir, name), p, width = w, height = h, dpi = 200)
 th <- theme_bw(base_size = 11)
@@ -214,6 +333,70 @@ if (file.exists(grid_file)) {
            "crowns_per_cell_map.png", 10, 6)
 }
 
+if (!is.null(paired_tab)) {
+  pt <- paired_tab[variable != "All" & size_class != "no value"]
+  pt[, variable := factor(variable, levels = names(class_defs),
+                          labels = c("DBH (cm)", "Max crown height (m)", "Crown diameter (m)"))]
+  pt[, x := reorder(paste(variable, size_class, sep = "|"), class_rank)]
+  save_fig(ggplot(pt, aes(x, count_ratio, colour = set)) +
+             scale_x_discrete(labels = function(x) sub("^.*\\|", "", x)) +
+             geom_hline(yintercept = 1, linetype = 2) +
+             geom_pointrange(aes(ymin = ratio_lo95, ymax = ratio_hi95), position = position_dodge(width = 0.5)) +
+             facet_wrap(~variable, scales = "free_x", ncol = 1) +
+             labs(x = "Size class", y = paste("Crowns relative to", ref, "(ratio of totals)"), colour = NULL,
+                  title = paste(site, "paired crown counts by size class"),
+                  subtitle = paste(length(paired_tiles), "paired 1 km tiles; 95% tile-bootstrap CI; below 1 = trees missed")) +
+             th + theme(axis.text.x = element_text(angle = 30, hjust = 1)),
+           "paired_count_ratio_by_class.png", 9, 10)
+  # Real-count histograms on the paired tiles (every crown, no subsampling),
+  # log-spaced bins to match the density plots. Lower panel: product minus
+  # reference per bin, so the missed trees show as negative bars.
+  hist_vars  <- list(DBH = "DBH (cm, log scale)", Area = "Crown area (m\u00b2, log scale)",
+                     Diameter = "Crown diameter (m, log scale)")
+  hist_title <- c(DBH = "DBH", Area = "crown area", Diameter = "crown diameter")
+  hist_tab <- rbindlist(lapply(names(hist_vars), function(v) {
+    x <- pd[[v]]; ok <- is.finite(x) & x > 0
+    if (!any(ok)) return(NULL)
+    b <- 10^seq(log10(min(x[ok])), log10(max(x[ok])), length.out = 61)
+    h <- data.table(set = as.character(pd$set[ok]), bin = findInterval(x[ok], b, rightmost.closed = TRUE))[, .N, by = .(set, bin)]
+    h <- merge(CJ(set = sets_all, bin = 1:60), h, by = c("set", "bin"), all.x = TRUE)[is.na(N), N := 0L]
+    h[, `:=`(variable = v, bin_lo = b[bin], bin_hi = b[bin + 1], bin_mid = sqrt(b[bin] * b[bin + 1]))]
+    h[, N_ref := N[set == ref_lv], by = bin][, diff := N - N_ref]
+  }))
+  fwrite(hist_tab[, .(variable, set, bin, bin_lo, bin_hi, N, N_ref, diff)], tab("paired_histograms"))
+  others <- setdiff(sets_all, ref_lv)
+  pal <- setNames(c("grey25", scales::hue_pal()(length(others))), c(ref_lv, others))
+  for (v in unique(hist_tab$variable)) {
+    hv <- hist_tab[variable == v]
+    hv[, panel := factor("Crowns on paired tiles", levels = c("Crowns on paired tiles", paste("Difference from", ref)))]
+    # Side-by-side bars within each log bin, one slot per non-reference set
+    bars <- hv[set != ref_lv][, k := match(set, others)]
+    w <- log10(bars$bin_hi / bars$bin_lo); n_o <- length(others)
+    bars[, `:=`(xmin = bin_lo * 10^(w * (k - 1 + 0.1) / n_o), xmax = bin_lo * 10^(w * (k - 0.1) / n_o),
+                panel = factor(paste("Difference from", ref), levels = levels(hv$panel)))]
+    save_fig(ggplot() +
+               geom_step(data = hv, aes(bin_lo, N, colour = set), direction = "hv") +
+               geom_rect(data = bars, aes(xmin = xmin, xmax = xmax, ymin = pmin(0, diff), ymax = pmax(0, diff), fill = set)) +
+               geom_hline(data = bars[1], aes(yintercept = 0), linetype = 2) +
+               scale_colour_manual(values = pal, aesthetics = c("colour", "fill"), breaks = names(pal)) +
+               scale_x_log10() + scale_y_continuous(labels = scales::label_comma()) +
+               facet_grid(panel ~ ., scales = "free_y", switch = "y") +
+               labs(x = hist_vars[[v]], y = NULL, colour = NULL, fill = NULL,
+                    title = paste(site, hist_title[[v]], "histogram, real counts"),
+                    caption = paste0(length(paired_tiles), " paired 1 km tiles; all crowns, no subsampling. ",
+                                     "Negative bars = crowns missing relative to ", ref, ".")) +
+               th + theme(strip.placement = "outside", strip.background.y = element_blank()),
+             paste0("paired_hist_", tolower(v), ".png"), 9, 7)
+  }
+  pcd <- pc[variable == "DBH" & size_class != "no value"]
+  pcd[, size_class := factor(size_class, levels = c(lab_breaks(class_defs$DBH$breaks)))]
+  save_fig(ggplot(pcd, aes(N_ref, N, colour = set)) + geom_abline(linetype = 2) + geom_point(alpha = 0.7) +
+             facet_wrap(~size_class, scales = "free") +
+             labs(x = paste("Crowns per tile,", ref), y = "Crowns per tile", colour = NULL,
+                  title = paste(site, "paired crowns per 1 km tile by DBH class (cm)")) + th,
+           "paired_tile_counts_dbh.png", 11, 8)
+}
+
 # ---- 5. Readiness report ----------------------------------------------------
 flag <- function(s) {
   f <- character()
@@ -254,6 +437,24 @@ if (!is.null(dist_tab) && nrow(dist_tab)) {
           "| Set | Variable | Median | Median (ref) | Ratio | KS D | Wasserstein-1 |", "|---|---|---|---|---|---|---|",
           sprintf("| %s | %s | %.2f | %.2f | %.2f | %.3f | %.2f |", dist_tab$set, dist_tab$variable, dist_tab$median,
                   dist_tab$median_ref, dist_tab$median_ratio, dist_tab$ks_D, dist_tab$wasserstein1))
+}
+if (!is.null(paired_tab)) {
+  pr <- paired_tab[variable %in% c("All", "DBH") & ref_total + total > 0]
+  md <- c(md, "", paste0("## Paired crown counts per 1 km tile vs ", ref), "",
+          paste0(length(paired_tiles), " tiles (list: `crowns_", site, "_paired_tiles.csv`). Real counts, no subsampling. ",
+                 "Net deficit = reference minus product per tile and class; a positive % missed means fewer crowns ",
+                 "than the reference. Height and crown diameter classes: `crowns_", site, "_paired_counts_by_class.csv`."), "",
+          "| Set | DBH class (cm) | Ref crowns/ha | Crowns/ha | Ratio (95% CI) | Net % missed | Tiles with deficit | Wilcoxon p |",
+          "|---|---|---|---|---|---|---|---|",
+          sprintf("| %s | %s | %.2f | %.2f | %.2f (%.2f-%.2f) | %.1f | %d/%d | %.2g |", pr$set, pr$size_class,
+                  pr$ref_per_ha, pr$per_ha, pr$count_ratio, pr$ratio_lo95, pr$ratio_hi95, pr$pct_missed_net,
+                  pr$tiles_with_deficit, pr$n_tiles, pr$wilcoxon_p))
+  if (nrow(paired_means))
+    md <- c(md, "", "Paired per-tile means (same tiles):", "",
+            "| Set | Variable | Mean of tile means | Ref | Mean paired difference | Wilcoxon p |", "|---|---|---|---|---|---|",
+            sprintf("| %s | %s | %.2f | %.2f | %.2f | %.2g |", paired_means$set, paired_means$variable,
+                    paired_means$mean_of_tile_means, paired_means$mean_of_tile_means_ref,
+                    paired_means$mean_paired_diff, paired_means$wilcoxon_p))
 }
 md <- c(md, "", paste0("Figures: `reports/figures/crowns_", site, "/`. Tables: `reports/tables/crowns_", site, "_*.csv`."))
 md_file <- file.path(cfg$repo_root, cfg$reports_dir, paste0("crowns_", site, "_report.md"))
