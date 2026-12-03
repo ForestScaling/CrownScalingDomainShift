@@ -392,20 +392,36 @@ if (length(paired_tiles) >= 2) {
 set.seed(1)   # keep figure samples independent of the paired-tile draw
 smp <- dt[, .SD[sample(.N, min(.N, n_sample))], by = set]
 th  <- theme_bw(base_size = 11)
+# ---- Set colours (fixed, so each set keeps its colour in every figure) ----
+# Okabe-Ito palette (colourblind safe). One hue per product; the Morford
+# height version is the lighter partner of the same hue.
+set_pal <- c(
+  "NEON10"           = "#000000",
+  "NEON10 (morford)" = "#999999",
+  "NAIP30"           = "#0072B2",
+  "NAIP30 (morford)" = "#56B4E9",
+  "NAIP60"           = "#D55E00",
+  "NAIP60 (morford)" = "#E69F00"
+)
+no_col <- setdiff(levels(dt$set), names(set_pal))
+if (length(no_col)) warning("No colour assigned for: ", paste(no_col, collapse = ", "))
+# Every discrete colour/fill scale uses set_pal, so no per-plot edits needed
+options(ggplot2.discrete.colour = function() scale_colour_manual(values = set_pal),
+        ggplot2.discrete.fill   = function() scale_fill_manual(values = set_pal))
 figs <- list()
 fig_size <- list()   # width, height in inches for saving
 
 figs$dbh_density <- ggplot(smp[is.finite(DBH) & DBH > 0], aes(DBH, colour = set)) + geom_density() +
-  scale_x_log10() + labs(x = "DBH (cm, log scale)", y = "Density", colour = NULL,
+  labs(x = "DBH (cm)", y = "Density", colour = NULL,
   title = paste(site, "DBH distribution"), caption = paste("Up to", n_sample, "crowns per set")) + th
 figs$size_class_distribution <- ggplot(size_tab, aes(size_class, if (is.na(area_ha)) N else per_ha, fill = set)) +
-  geom_col(position = position_dodge(preserve = "single")) + scale_y_log10() +
-  labs(x = "DBH size class (cm)", y = if (is.na(area_ha)) "Crowns (log scale)" else "Crowns per ha (log scale)",
+  geom_col(position = position_dodge(preserve = "single")) + 
+  labs(x = "DBH size class (cm)", y = if (is.na(area_ha)) "Crowns" else "Crowns per ha",
        fill = NULL, title = paste(site, "crowns by DBH size class")) + th
 fig_size$size_class_distribution <- c(9, 5)
-figs$crown_area_density <- ggplot(smp[Area > 0], aes(Area, colour = set)) + geom_density() + scale_x_log10() +
-  labs(x = "Crown area (m², log scale)", y = "Density", colour = NULL,
-       title = paste(site, "crown area distribution")) + th
+figs$crown_area_density <- ggplot(smp[Area > 0 & height_source == "neon_chm"], aes(Area, colour = set)) + geom_density() + 
+  labs(x = "Crown area (m²)", y = "Density", colour = NULL, 
+       title = paste(site, "crown area distribution")) + th + xlim(0,200)
 figs$height_hist <- ggplot(smp[is.finite(Max_Height)], aes(Max_Height)) + geom_histogram(binwidth = 1) +
   facet_wrap(~set, scales = "free_y") +
   labs(x = "Max crown height (m)", y = "Crowns", title = paste(site, "crown heights")) + th
@@ -475,7 +491,6 @@ if (!is.null(paired_tab)) {
   }))
   save_tab(hist_tab[, .(variable, set, bin, bin_lo, bin_hi, N, N_ref, diff)], "paired_histograms")
   others <- setdiff(sets_all, ref_lv)
-  pal <- setNames(c("grey25", scales::hue_pal()(length(others))), c(ref_lv, others))
   for (v in unique(hist_tab$variable)) {
     hv <- hist_tab[variable == v]
     hv[, panel := factor("Crowns on paired tiles", levels = c("Crowns on paired tiles", paste("Difference from", ref)))]
@@ -489,8 +504,8 @@ if (!is.null(paired_tab)) {
                geom_step(data = hv, aes(bin_lo, N, colour = set), direction = "hv") +
                geom_rect(data = bars, aes(xmin = xmin, xmax = xmax, ymin = pmin(0, diff), ymax = pmax(0, diff), fill = set)) +
                geom_hline(data = bars[1], aes(yintercept = 0), linetype = 2) +
-               scale_colour_manual(values = pal, aesthetics = c("colour", "fill"), breaks = names(pal)) +
-               scale_x_log10() + scale_y_continuous(labels = scales::label_comma()) +
+      scale_colour_manual(values = set_pal, aesthetics = c("colour", "fill")) +
+              scale_y_continuous(labels = scales::label_comma()) +
                facet_grid(panel ~ ., scales = "free_y", switch = "y") +
                labs(x = hist_vars[[v]], y = NULL, colour = NULL, fill = NULL,
                     title = paste(site, hist_title[[v]], "histogram, real counts"),
@@ -510,7 +525,7 @@ if (!is.null(paired_tab)) {
 
 figs$dbh_hist <- ggplot(smp[is.finite(DBH) & DBH > 0], aes(DBH, fill = set)) +
   geom_histogram(alpha = 0.7, position = "identity", bins = 60) +
-  scale_x_log10() + labs(x = "DBH (cm, log scale)", y = "Crowns", fill = NULL,
+  labs(x = "DBH (cm)", y = "Crowns", fill = NULL,
                          title = paste(site, "DBH distribution"), caption = paste("Up to", n_sample, "crowns per set")) + th
 
 if (opts$save_outputs) {
