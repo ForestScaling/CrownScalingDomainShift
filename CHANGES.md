@@ -74,3 +74,19 @@ Python utilities were tested on synthetic rasters (projection, CHM filtering acr
 and nodata, tile/CHM discovery, filenames). DeepForest and R aren't available in my
 environment, so the training/evaluation calls and every R script are untested. The
 smoke-test order in README.md is designed to surface problems cheaply.
+
+
+## 2026-12-02: alpha recovery matches Eichenwald et al. (2025) / ForestForTrees; NLCD forest mask
+
+- **Bug:** every cell that reached Stan failed with `object 'trunc_output' not found`. The
+  October 2025 ScalingFromSky `fit_alpha_model()` computed R2_kernel from a global variable
+  named `trunc_output`, which only existed in Adam's interactive sessions. ForestForTrees
+  (same repo, renamed) fixed it. `recover_alpha.R` now uses the ForestForTrees API
+  (`potential_break`, `truncate_filter`, `fit_alpha_model`, `estimate_total_trees`).
+- **Prior:** alpha prior is the site's FIA random-forest prior (HARV N(1.993, 0.260)), not the
+  vignette placeholder N(1.4, 0.3). LAI is the NEON site value (HARV 5.427) for every cell, as
+  in both papers; `lai_source: cell` restores per-cell LAI.
+- **Eligibility:** >= 25 crowns at 10 < DBH <= 50 cm (papers). The 75-crown floor is now 0.
+- **Validation:** cells need R-hat <= 1.05 and R2_kernel >= 0.6 (`usable`).
+- **New:** `05_crown_metrics/forest_mask.R` + `submit.sh forestmask`: NLCD fractions per cell;
+  only cells passing `forest_mask:` rules are fitted (and counted for chunking).

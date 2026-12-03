@@ -73,7 +73,8 @@ bash slurm/submit.sh predict     NAIP60 HARV trained
 
 # --- once per site ----------------------------------------------------------
 bash slurm/submit.sh grid HARV
-bash slurm/submit.sh lai  HARV
+bash slurm/submit.sh forestmask HARV                 # NLCD fractions per cell (after grid)
+bash slurm/submit.sh lai  HARV                       # only needed for lai_source: cell
 
 # --- size-abundance, per product x height source ----------------------------
 bash slurm/submit.sh crowns NAIP60 HARV              # NEON CHM heights
@@ -112,6 +113,7 @@ height-source runs never mix. Small outputs go to `reports/` inside the repo.
 | evaluate | `reports/tables/eval_{product}_{model}_{summary,detections}.csv`; `reports/figures/eval_{product}_{model}/` |
 | predict | `DeepForest/Outputs/{product}/{site}/{product}_{model}_p{patch}_o{overlap}_t{thr}_f{focal}_{site}_{tile}.shp` |
 | grid | `DeepForest/Shapefiles/{site}_grid_1ha.gpkg`, `{site}_grid_1ha_tiles.csv` |
+| forestmask | `DeepForest/Shapefiles/{site}_grid_1ha_nlcd.{csv,gpkg}`; `reports/tables/forest_mask_{site}.csv`; `reports/figures/forest_mask_{site}.png` |
 | lai | `ScalingAcrossResolution/data/LAI/{site}_gridLAI.csv` |
 | crowns | `ScalingAcrossResolution/data/CrownDatasets/{site}_{product}[_morford]_trees_{tile}.csv` |
 | alpha | `ScalingAcrossResolution/Results/Parameters/{site}/{product}[_morford]/Chunks/*_{alpha,trees,skipped}.csv` |
@@ -130,12 +132,17 @@ Settings that appear in the Methods live in `config/products.yaml`:
 | `detection.chm_min_height` | 3 m | mean NEON CHM within the crown |
 | `training.epochs`, `training.seed` | 50, 42 | train site BART |
 | `predict.patch_size`, `patch_overlap` | NAIP30: 200 px, 0.25; NAIP60: 100 px, 0.25 | both a 60 m focal view |
-| `size_abundance.prior_mean`, `prior_sd` | 1.4, 0.3 | LAI-informed prior (Eichenwald et al. 2025) |
-| `size_abundance.min_crowns_per_cell` | 75 | cells below this are skipped and logged |
+| `sites.<site>.alpha_prior_mean`, `_sd` | HARV 1.993, 0.260 | FIA random-forest prior shipped with ForestForTrees (`alpha_priors`) |
+| `sites.<site>.lai_site` | HARV 5.427 | NEON site LAI shipped with ForestForTrees; down-weights the likelihood, not a prior |
+| `size_abundance.min_trees_10_50` | 25 | crowns with 10 < DBH <= 50 cm needed to fit a cell (Eichenwald et al. 2025) |
+| `size_abundance.ntot_prior_mean`, `_sd` | 1250, 625 | TreeMap-derived N_tot prior (ForestForTrees) |
+| `size_abundance.min_r2_kernel` | 0.6 | cells below are fitted but excluded from validation |
+| `forest_mask.*` | NLCD 41/42/43; road 21/22 <= 35% and linear; other <= 5%; full cells | cells failing are not fitted |
 | `height_sources.morford.scale` | 1.0 | values are metres |
 
 Crown diameter follows Eichenwald et al. (2025): 0.5 · √(P² − 8A). DBH comes from
-`itcSegment::dbh()` with crown diameter and zonal-max height.
+`itcSegment::dbh()` (biome 0, Jucker et al. 2017 global; matches the ForestForTrees
+HARV sample data) with crown diameter and zonal-max height.
 
 ## Git policy
 
@@ -156,6 +163,9 @@ Still to build:
 - A chained `run_all.sh` using Slurm dependencies
 
 ## Requirements
+
+R/4.4.0 needs ForestForTrees (renamed from ScalingFromSky):
+`remotes::install_github("ForestScaling/ScalingFromSkyPackage")`.
 
 Python env `deepforest2` (miniconda3/24.1.2-py310): deepforest, rasterio, geopandas, pyyaml.
 R 4.4.0 with gcc/12.3.0, proj/9.2.1, gdal/3.7.3: sf, terra, dplyr, data.table, yaml,
