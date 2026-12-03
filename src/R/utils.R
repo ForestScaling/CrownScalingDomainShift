@@ -169,3 +169,50 @@ cs_read_grid <- function(cfg, site) {
   if (!file.exists(f)) stop("Grid not found: ", f, ". Run 05_crown_metrics/make_grid.R first.")
   st_read(f, layer = "grid", quiet = TRUE)
 }
+
+# ---- NLCD forest mask --------------------------------------------------------
+# Per-cell NLCD fractions come from 05_crown_metrics/forest_mask.R; the rules
+# (thresholds in config forest_mask:) are applied here, so they can be retuned
+# without recomputing. Returns grid_id, forest_ok, mask_reason ("" when ok).
+cs_forest_mask <- function(cfg, site) {
+  f <- cs_dpath(cfg, "site_forest_mask", site = site)
+  if (!file.exists(f)) stop("Forest mask not found: ", f, ". Run: bash slurm/submit.sh forestmask ", site)
+  m  <- read.csv(f)
+  fm <- cfg$forest_mask
+  # forest_mask.R stores one frac_c<code> column per NLCD class plus frac_nodata
+  class_frac <- function(codes) {
+    cols <- intersect(paste0("frac_c", codes), names(m))
+    if (length(cols)) rowSums(m[, cols, drop = FALSE]) else rep(0, nrow(m))
+  }
+  m$frac_forest <- class_frac(fm$forest_classes)
+  m$frac_road   <- class_frac(fm$road_classes)
+  m$frac_other  <- pmax(0, 1 - m$frac_forest - m$frac_road)   # includes NoData
+  if (!identical(sort(as.integer(strsplit(as.character(m$road_classes_used[1]), ";")[[1]])), sort(as.integer(fm$road_classes))))
+    stop("forest_mask.road_classes changed since forest_mask.R ran; rerun it (frac_road_core depends on them).")
+  road_ok <- if (isTRUE(fm$road_linear_only)) m$frac_road_core <= 0 else TRUE
+  m$mask_reason <- ifelse(m$cell_area_frac < fm$min_cell_area_frac, "partial_cell",
+                   ifelse(m$frac_other > fm$max_other_frac, "not_forest",
+                   ifelse(m$frac_road > fm$max_road_frac, "too_much_road_class",
+                   ifelse(!road_ok, "road_class_not_linear", ""))))
+  m$forest_ok <- m$mask_reason == ""
+  m[, c("grid_id", "forest_ok", "mask_reason", "frac_forest", "frac_road", "frac_other",
+        "frac_road_core", "cell_area_frac")]
+}
+
+# ---- Cells that recover_alpha.R fits ------------------------------------------
+# One definition shared by recover_alpha.R (chunking) and summarize_alpha.R
+# (expected chunk count): cells with crowns, minus cells failing the forest mask.
+cs_alpha_cells <- function(cfg, site, label, select = NULL) {
+  files <- list.files(cs_spath(cfg, "crown_datasets_dir"),
+                      pattern = paste0("^", site, "_", label, "_trees_.*\\.csv$"), full.names = TRUE)
+  if (!length(files)) return(NULL)
+  df <- data.table::rbindlist(lapply(files, data.table::fread, select = select), fill = TRUE)
+  df <- df[!is.na(df$grid_id) & is.finite(df$DBH), ]
+  ids <- sort(unique(df$grid_id))
+  n_with_crowns <- length(ids)
+  if (isTRUE(cfg$size_abundance$forest_mask)) {
+    m <- cs_forest_mask(cfg, site)
+    ids <- intersect(ids, m$grid_id[m$forest_ok])
+  }
+  list(df = df, ids = ids, n_with_crowns = n_with_crowns)
+}

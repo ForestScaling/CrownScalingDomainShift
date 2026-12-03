@@ -9,6 +9,7 @@
 #   bash slurm/submit.sh predict     NAIP30 HARV [trained|prebuilt]
 #   bash slurm/submit.sh filter      NAIP30 HARV     (re-apply CHM filter, no re-predict)
 #   bash slurm/submit.sh grid        HARV
+#   bash slurm/submit.sh forestmask  HARV            (NLCD fractions per 1 ha cell; after grid)
 #   bash slurm/submit.sh crowns      NAIP30 HARV [neon_chm|morford]
 #   bash slurm/submit.sh summarize   HARV            (assess crowns before alpha)
 #   bash slurm/submit.sh summarize   HARV --paired-tiles 50   (any summarize_crowns.R flags pass through)
@@ -45,6 +46,7 @@ case "$stage" in
     sb --array=1-"$tasks" --export=ALL,PRODUCT=$1,SITE=$2,MODEL=${3:-trained} slurm/04_predict.sbatch ;;
   filter)      sb --export=ALL,PRODUCT=$1,SITE=$2 slurm/04_filter.sbatch ;;
   grid)        sb --export=ALL,SITE=$1 slurm/05_make_grid.sbatch ;;
+  forestmask)  sb --export=ALL,SITE=$1 slurm/05_forest_mask.sbatch ;;
   summarize)
     site=$1; shift
     export CS_SUMMARIZE_ARGS="$*"   # in the environment, not --export, so commas in --tiles survive
