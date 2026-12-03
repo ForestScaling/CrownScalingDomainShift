@@ -10,7 +10,9 @@
 # Data outputs  ({scaling_root}/Results/Parameters/{site}/{set}/):
 #   {site}_{set}_parameters.csv   one row per cell: alpha and N_tot posterior summaries
 #   {site}_{set}_parameters.tif   EPSG:5070, 100 m; layers alpha_mean, alpha_sd,
-#                                 ntot_mean, ntot_sd, n_crowns, converged
+#                                 ntot_mean, ntot_sd, n_crowns, converged, usable
+# usable = converged (R-hat) and alpha R2_kernel >= size_abundance.min_r2_kernel
+# (ForestForTrees/MEE validation rule). Validation and maps use usable cells.
 # Report outputs (repo):
 #   reports/tables/alpha_{site}_coverage.csv     cells, chunks found/missing, skips, convergence
 #   reports/tables/alpha_{site}_validation.csv   R2, RMSE, MAE, bias vs reference (alpha, N_tot)
@@ -30,6 +32,7 @@ cfg  <- cs_config(cs_repo_root())
 site <- args$site; ref <- args$reference
 sa   <- cfg$size_abundance
 max_rhat <- sa$max_rhat
+min_r2   <- if (is.null(sa$min_r2_kernel)) 0 else sa$min_r2_kernel
 fig_dir <- dirname(cs_rpath(cfg, "figures", paste0("alpha_", site), "x"))
 dir.create(fig_dir, showWarnings = FALSE, recursive = TRUE)
 tab <- function(name) cs_rpath(cfg, "tables", paste0("alpha_", site, "_", name, ".csv"))
@@ -63,37 +66,41 @@ for (s in sets) {
   A <- read_chunks("alpha"); Tt <- read_chunks("trees"); S <- read_chunks("skipped")
   chunk_ids <- sort(as.integer(sub(".*_chunk([0-9]+)_alpha\\.csv$", "\\1", A$files)))
 
-  # Expected chunks: same grid list recover_alpha.R builds from the crown datasets
-  label_files <- list.files(cs_spath(cfg, "crown_datasets_dir"),
-                            pattern = paste0("^", site, "_", s, "_trees_.*\\.csv$"), full.names = TRUE)
-  n_cells_data <- if (length(label_files))
-    uniqueN(rbindlist(lapply(label_files, fread, select = c("grid_id", "DBH")))[!is.na(grid_id) & is.finite(DBH), grid_id])
-    else NA_integer_
-  expected <- if (is.na(n_cells_data)) NA_integer_ else ceiling(n_cells_data / sa$chunk_size)
+  # Expected chunks: same cell list recover_alpha.R builds (crowns + forest mask)
+  ac <- cs_alpha_cells(cfg, site, s, select = c("grid_id", "DBH"))
+  n_cells_data <- if (is.null(ac)) NA_integer_ else ac$n_with_crowns
+  n_fittable   <- if (is.null(ac)) NA_integer_ else length(ac$ids)
+  expected <- if (is.na(n_fittable)) NA_integer_ else ceiling(n_fittable / sa$chunk_size)
   missing <- if (is.na(expected)) integer() else setdiff(seq_len(expected), chunk_ids)
 
   sk <- S$data
   skip_n <- function(pat) if (nrow(sk)) sum(grepl(pat, sk$reason)) else 0L
-  cov <- data.table(set = s, n_cells_with_crowns = n_cells_data, expected_chunks = expected,
+  cov <- data.table(set = s, n_cells_with_crowns = n_cells_data, n_cells_forest_mask = n_fittable,
+                    expected_chunks = expected,
                     chunks_found = length(chunk_ids), missing_chunks = paste(missing, collapse = ","),
-                    skipped_too_few_crowns = skip_n("too_few"), skipped_no_lai = skip_n("no_lai"),
-                    model_errors = skip_n("model_error"), fitted = 0L, converged = 0L)
+                    skipped_too_few_crowns = skip_n("^too_few_crowns"),
+                    skipped_too_few_trees_10_50 = skip_n("too_few_trees_10_50"), skipped_no_lai = skip_n("no_lai"),
+                    model_errors = skip_n("model_error"), fitted = 0L, converged = 0L, usable = 0L)
 
   if (nrow(A$data) && nrow(Tt$data)) {
     av <- pick_var(A$data, sa$alpha_variable, "alpha"); tv <- pick_var(Tt$data, sa$ntot_variable, "ntot")
     keep <- c("grid", "mean", "median", "sd", "q5", "q95", "rhat", "ess_bulk")
-    a <- A$data[variable == av, c(keep, "n_crowns", "breakpoint"), with = FALSE]
+    extra <- intersect(c("n_crowns", "n_10_50", "n_fit", "breakpoint_cm", "R2_kernel"), names(A$data))
+    a <- A$data[variable == av, c(keep, extra), with = FALSE]
+    if (!"R2_kernel" %in% names(a)) a[, R2_kernel := NA_real_]
+    setnames(a, "R2_kernel", "alpha_R2_kernel")
     setnames(a, keep, c("grid_id", paste0("alpha_", keep[-1])))
     t <- Tt$data[variable == tv, keep, with = FALSE]
     setnames(t, keep, c("grid_id", paste0("ntot_", keep[-1])))
     cells <- merge(a, t, by = "grid_id", all = TRUE)
     cells[, converged := is.finite(alpha_mean) & is.finite(ntot_mean) & is.finite(alpha_rhat) & alpha_rhat <= max_rhat & is.finite(ntot_rhat) & ntot_rhat <= max_rhat]
+    cells[, usable := converged & is.finite(alpha_R2_kernel) & alpha_R2_kernel >= min_r2]
     cells[, set := s]
-    cov[, `:=`(fitted = nrow(cells), converged = sum(cells$converged))]
+    cov[, `:=`(fitted = nrow(cells), converged = sum(cells$converged), usable = sum(cells$usable))]
 
     out_dir <- file.path(param_root, s)
     fwrite(cells, file.path(out_dir, paste0(site, "_", s, "_parameters.csv")))
-    layers <- c("alpha_mean", "alpha_sd", "ntot_mean", "ntot_sd", "n_crowns", "converged")
+    layers <- c("alpha_mean", "alpha_sd", "ntot_mean", "ntot_sd", "n_crowns", "converged", "usable")
     r <- rast(template, nlyrs = length(layers)); names(r) <- layers
     idx <- cs_grid_cells(template, cells$grid_id)
     for (l in layers) { v <- rep(NA_real_, ncell(template)); v[idx] <- as.numeric(cells[[l]]); values(r[[l]]) <- v }
@@ -101,7 +108,7 @@ for (s in sets) {
     cells_all[[s]] <- cells
   }
   coverage[[s]] <- cov
-  cat(sprintf("%-16s fitted %4d | converged %4d | chunks %d/%s%s\n", s, cov$fitted, cov$converged,
+  cat(sprintf("%-16s fitted %4d | converged %4d | usable %4d | chunks %d/%s%s\n", s, cov$fitted, cov$converged, cov$usable,
               cov$chunks_found, ifelse(is.na(expected), "?", expected),
               ifelse(length(missing), paste0(" | MISSING: ", cov$missing_chunks), "")))
 }
@@ -115,8 +122,8 @@ fit_stats <- function(x, y) list(n = length(x), r2 = if (length(x) > 2) cor(x, y
                                  rmse = sqrt(mean((x - y)^2)), mae = mean(abs(x - y)), bias = mean(x - y))
 val <- NULL; pairs <- NULL
 if (ref %in% cells_all$set) {
-  r0 <- cells_all[set == ref & converged, .(grid_id, alpha_ref = alpha_mean, ntot_ref = ntot_mean)]
-  pairs <- merge(cells_all[set != ref & converged, .(set, grid_id, alpha_mean, ntot_mean)], r0, by = "grid_id")
+  r0 <- cells_all[set == ref & usable, .(grid_id, alpha_ref = alpha_mean, ntot_ref = ntot_mean)]
+  pairs <- merge(cells_all[set != ref & usable, .(set, grid_id, alpha_mean, ntot_mean)], r0, by = "grid_id")
   pairs <- pairs[is.finite(alpha_mean) & is.finite(alpha_ref) & is.finite(ntot_mean) & is.finite(ntot_ref)]
   if (nrow(pairs)) {
     val <- rbind(pairs[, c(parameter = "alpha", fit_stats(alpha_mean, alpha_ref)), by = set],
@@ -134,16 +141,16 @@ if (!is.null(pairs) && nrow(pairs)) {
                geom_abline(linetype = 2) + facet_wrap(~set) + coord_equal() +
                labs(x = paste(pv[3], "from", ref), y = pv[3], fill = "Cells",
                     title = paste(site, pv[3], "per 1 ha cell vs", ref),
-                    subtitle = paste("Converged cells only (R-hat <=", max_rhat, ")")) + th, pv[4])
+                    subtitle = paste0("Usable cells only (R-hat <= ", max_rhat, ", R2_kernel >= ", min_r2, ")")) + th, pv[4])
   }
 }
-map_df <- merge(grid, cells_all[, .(grid_id, set, alpha_mean, ntot_mean, converged)], by = "grid_id")
-map_df$alpha_plot <- ifelse(map_df$converged, map_df$alpha_mean, NA)
+map_df <- merge(grid, cells_all[, .(grid_id, set, alpha_mean, ntot_mean, usable)], by = "grid_id")
+map_df$alpha_plot <- ifelse(map_df$usable, map_df$alpha_mean, NA)
 mt <- theme_void(base_size = 11) + theme(plot.background = element_rect(fill = "white", colour = NA))
 save_fig(ggplot(map_df) + geom_sf(aes(fill = alpha_plot), colour = NA) + facet_wrap(~set) +
            scale_fill_viridis_c(na.value = "grey80") +
            labs(fill = "alpha", title = paste(site, "recovered alpha per 1 ha cell"),
-                subtitle = "Grey: fitted but not converged") + mt, "alpha_maps.png", 11, 6)
+                subtitle = "Grey: fitted but not usable (R-hat or R2_kernel)") + mt, "alpha_maps.png", 11, 6)
 if (!is.null(pairs) && nrow(pairs)) {
   dmap <- merge(grid, pairs[, .(grid_id, set, d_alpha = alpha_mean - alpha_ref)], by = "grid_id")
   lim <- max(abs(dmap$d_alpha), na.rm = TRUE)
@@ -156,14 +163,15 @@ if (!is.null(pairs) && nrow(pairs)) {
 # ---- Report -----------------------------------------------------------------
 md <- c(paste0("# Size-abundance recovery: ", site), "",
         paste0("Generated ", format(Sys.time(), "%Y-%m-%d %H:%M"), ". Convergence: R-hat <= ", max_rhat,
-               " for both alpha and N_tot."), "",
-        "| Set | Cells with crowns | Chunks found / expected | Missing chunks | Too few crowns | No LAI | Model errors | Fitted | Converged |",
-        "|---|---|---|---|---|---|---|---|---|",
-        sprintf("| %s | %s | %d / %s | %s | %d | %d | %d | %d | %d |", coverage$set, coverage$n_cells_with_crowns,
+               " for both alpha and N_tot. Usable: converged and alpha R2_kernel >= ", min_r2, "."), "",
+        "| Set | Cells with crowns | Pass forest mask | Chunks found / expected | Missing chunks | Too few crowns | <25 trees 10-50 cm | No LAI | Model errors | Fitted | Converged | Usable |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
+        sprintf("| %s | %s | %s | %d / %s | %s | %d | %d | %d | %d | %d | %d | %d |", coverage$set, coverage$n_cells_with_crowns,
+                coverage$n_cells_forest_mask,
                 coverage$chunks_found, ifelse(is.na(coverage$expected_chunks), "?", coverage$expected_chunks),
                 ifelse(nzchar(coverage$missing_chunks), coverage$missing_chunks, "none"),
-                coverage$skipped_too_few_crowns, coverage$skipped_no_lai, coverage$model_errors,
-                coverage$fitted, coverage$converged))
+                coverage$skipped_too_few_crowns, coverage$skipped_too_few_trees_10_50, coverage$skipped_no_lai,
+                coverage$model_errors, coverage$fitted, coverage$converged, coverage$usable))
 if (any(nzchar(coverage$missing_chunks))) {
   md <- c(md, "", "Resubmit only the missing chunks, e.g.:", "", "```bash",
           sprintf("CS_ARRAY=%s bash slurm/submit.sh alpha %s %s%s", coverage$missing_chunks[nzchar(coverage$missing_chunks)],
@@ -173,7 +181,7 @@ if (any(nzchar(coverage$missing_chunks))) {
           "```")
 }
 if (!is.null(val)) {
-  md <- c(md, "", paste0("## Validation vs ", ref, " (converged cells in both)"), "",
+  md <- c(md, "", paste0("## Validation vs ", ref, " (usable cells in both)"), "",
           "| Parameter | Set | Cells | R² | RMSE | MAE | Bias |", "|---|---|---|---|---|---|---|",
           sprintf("| %s | %s | %d | %.3f | %.3f | %.3f | %.3f |", val$parameter, val$set, val$n, val$r2,
                   val$rmse, val$mae, val$bias))

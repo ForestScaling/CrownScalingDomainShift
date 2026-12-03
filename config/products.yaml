@@ -4,8 +4,13 @@
 # =============================================================================
 
 sites:
-  BART: {split: Training, chm_year: 2022, lai_year: 2019}
-  HARV: {split: Testing,  chm_year: 2022, lai_year: 2019}
+  # lai_site and alpha_prior_* are the site values shipped with ForestForTrees
+  # (data: Leaf_area_index, alpha_priors = FIA random-forest prior), i.e. the
+  # values used in Eichenwald et al. (2025, GEB) and the ForestForTrees paper (MEE).
+  BART: {split: Training, chm_year: 2022, lai_year: 2019,
+         lai_site: 4.946552, alpha_prior_mean: 2.165678, alpha_prior_sd: 0.425377}
+  HARV: {split: Testing,  chm_year: 2022, lai_year: 2019,
+         lai_site: 5.426923, alpha_prior_mean: 1.993173, alpha_prior_sd: 0.260176}
 
 detection:
   score_threshold: 0.05   # applied to all models; report this value in Methods
@@ -22,14 +27,40 @@ training:
   seed: 42
 
 size_abundance:
-  min_crowns_per_cell: 75
-  prior_mean: 1.4         # LAI-informed prior, following Eichenwald et al. (2025)
+  # Settings below follow Eichenwald et al. (2025, GEB) and the ForestForTrees
+  # package/vignette (MEE) unless noted. Package: ForestScaling/ScalingFromSkyPackage.
+  min_trees_10_50: 25     # cell needs >= 25 crowns with 10 < DBH <= 50 cm (as in both papers)
+  min_crowns_per_cell: 0  # optional extra floor on all crowns; was 75 (not in the papers)
+  # LAI is NOT the prior. It down-weights the likelihood: 1 - sqrt(LAI/10 * breakpoint_norm).
+  lai_source: site        # site = sites.<site>.lai_site for every cell (as in both papers)
+                          # cell = per-cell mean NEON LAI from extract_grid_lai.R
+  prior_source: site      # site = sites.<site>.alpha_prior_* (FIA random forest, as in both papers)
+                          # fixed = prior_mean / prior_sd below
+  prior_mean: 1.4         # only used when prior_source: fixed (ForestForTrees vignette placeholder)
   prior_sd:   0.3
+  ntot_prior_mean: 1250   # TreeMap-derived, ForestForTrees default (GEB HARV script used 630 / 200)
+  ntot_prior_sd:   625
+  min_r2_kernel: 0.6      # cells with KDE fit R2 below this are fitted but excluded from validation (MEE)
+  forest_mask: true       # fit only cells passing the NLCD forest mask (forest_mask: block below)
   chunk_size: 50
   seed: 42
   max_rhat: 1.05          # cells above this (alpha or N_tot) are excluded from validation stats
   alpha_variable: null    # posterior_summary 'variable' to use; null = the only one present
   ntot_variable:  null
+
+# NLCD forest mask for 1 ha cells (pipeline/05_crown_metrics/forest_mask.R).
+# forest_mask.R writes per-cell class fractions once; these thresholds are applied
+# at fit time, so editing them here needs no rerun of forest_mask.R.
+ # NLCD_Northeast.tif is the CEC NALCMS 30 m land cover, not NLCD:
+# 1 needleleaf, 5 broadleaf deciduous, 6 mixed forest; 14 wetland; 17 urban; 18 water
+forest_mask:
+  forest_classes: [1, 5, 6]
+  road_classes:   [17]           # urban; NALCMS has no separate road class
+  max_road_frac:  0.35           # one 30 m road pixel row across a 100 m cell is ~0.30 of the cell
+  road_linear_only: true         # reject cells holding a road-class pixel whose 8 neighbours are all
+                                 # road-class too (a lot or clearing, not a 1-2 pixel wide road)
+  max_other_frac: 0.05           # everything else (water, wetland, shrub, grass, ag, dense developed, NoData)
+  min_cell_area_frac: 0.99       # drop cells cut by the AOP boundary
 
 products:
   NEON10:
