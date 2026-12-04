@@ -42,7 +42,13 @@ save_fig <- function(p, name, w = 9, h = 5) ggsave(file.path(fig_dir, name), p, 
 param_root <- dirname(dirname(cs_spath(cfg, "parameters_dir", site = site, product = "x")))
 sets <- sort(basename(list.dirs(param_root, recursive = FALSE)))
 sets <- sets[vapply(sets, function(s) dir.exists(file.path(param_root, s, "Chunks")), logical(1))]
-if (!length(sets)) stop("No parameter chunks under ", param_root)
+# Only product sets this pipeline writes (config products, plus _morford height runs);
+# scaling_root also holds chunk folders from the earlier ScalingAcrossResolution pipeline.
+known  <- c(names(cfg$products), paste0(names(cfg$products), "_morford"))
+legacy <- setdiff(sets, known)
+if (length(legacy)) cat("Ignoring chunk folders not in config/products.yaml:", paste(legacy, collapse = ", "), "\n")
+sets <- intersect(sets, known)
+if (!length(sets)) stop("No parameter chunks for configured products under ", param_root)
 
 pick_var <- function(d, wanted, what) {
   v <- unique(d$variable)
@@ -103,7 +109,12 @@ for (s in sets) {
     layers <- c("alpha_mean", "alpha_sd", "ntot_mean", "ntot_sd", "n_crowns", "converged", "usable")
     r <- rast(template, nlyrs = length(layers)); names(r) <- layers
     idx <- cs_grid_cells(template, cells$grid_id)
-    for (l in layers) { v <- rep(NA_real_, ncell(template)); v[idx] <- as.numeric(cells[[l]]); values(r[[l]]) <- v }
+    for (l in layers) {
+      v <- rep(NA_real_, ncell(template))
+      if (l %in% names(cells)) v[idx] <- as.numeric(cells[[l]])
+      else warning(s, ": column '", l, "' missing from chunk files; layer left NA")
+      values(r[[l]]) <- v
+    }
     writeRaster(r, file.path(out_dir, paste0(site, "_", s, "_parameters.tif")), overwrite = TRUE)
     cells_all[[s]] <- cells
   }
